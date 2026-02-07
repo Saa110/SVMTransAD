@@ -1,0 +1,20 @@
+{
+  "window_size": 30,
+  "pot_quantile": 0.90,
+  "pot_level": 0.05,
+  "min_excess": 5,
+  "batch_size": 64,
+  "embed_dim": 64,
+  "num_heads": 4,
+  "ff_dim": 128,
+  "model_version": "1.0.0",
+  "deployment_config": {
+    "max_buffer_size": 1000,
+    "auto_pot_init_threshold": 150,
+    "log_level": "INFO",
+    "enable_metrics": true,
+    "health_check_interval": 30
+  }
+}
+
+

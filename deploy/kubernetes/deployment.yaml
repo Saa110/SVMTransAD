@@ -1,0 +1,127 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tranad-api
+  labels:
+    app: tranad-api
+    version: v1
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: tranad-api
+  template:
+    metadata:
+      labels:
+        app: tranad-api
+        version: v1
+    spec:
+      containers:
+      - name: tranad-api
+        image: tranad-anomaly-detection:latest
+        ports:
+        - containerPort: 8000
+          name: http
+        env:
+        - name: MODEL_PATH
+          value: "/app/models/tranad_model.keras"
+        - name: CONFIG_PATH
+          value: "/app/deploy/model_config.json"
+        - name: LOG_LEVEL
+          value: "INFO"
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 2
+        volumeMounts:
+        - name: model-storage
+          mountPath: /app/models
+          readOnly: true
+        - name: config-volume
+          mountPath: /app/deploy/model_config.json
+          subPath: model_config.json
+          readOnly: true
+      volumes:
+      - name: model-storage
+        persistentVolumeClaim:
+          claimName: tranad-model-pvc
+      - name: config-volume
+        configMap:
+          name: tranad-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tranad-api-service
+  labels:
+    app: tranad-api
+spec:
+  type: ClusterIP
+  ports:
+  - port: 8000
+    targetPort: 8000
+    protocol: TCP
+    name: http
+  selector:
+    app: tranad-api
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tranad-config
+data:
+  model_config.json: |
+    {
+      "window_size": 30,
+      "pot_quantile": 0.90,
+      "pot_level": 0.05,
+      "min_excess": 5,
+      "batch_size": 64,
+      "embed_dim": 64,
+      "num_heads": 4,
+      "ff_dim": 128,
+      "model_version": "1.0.0",
+      "deployment_config": {
+        "max_buffer_size": 1000,
+        "auto_pot_init_threshold": 150,
+        "log_level": "INFO",
+        "enable_metrics": true,
+        "health_check_interval": 30
+      }
+    }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tranad-model-pvc
+spec:
+  accessModes:
+    - ReadOnlyMany
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: fast-ssd  # Adjust based on your cluster
+
+
+
+
+

@@ -1,10 +1,11 @@
-import tensorflow as tf
 import os
 from tensorflow.keras import layers, Model
 import numpy as np
 from scipy.stats import genpareto
 import matplotlib.pyplot as plt
-
+import tensorflow as tf
+from tqdm import tqdm
+from tensorflow.keras.models import load_model
 def load_npy_dataset(folder, prefix="", window_size=30, less=False):
     """
     Load dataset from .npy files and prepare windows.
@@ -20,9 +21,14 @@ def load_npy_dataset(folder, prefix="", window_size=30, less=False):
         test_windows: [N_test, window_size, F]
         labels: [T_test] or [T_test, F]
     """
-    train = np.load(os.path.join(folder, f"{prefix}train.npy")).astype(np.float32)
-    test = np.load(os.path.join(folder, f"{prefix}test.npy")).astype(np.float32)
-    labels = np.load(os.path.join(folder, f"{prefix}labels.npy")).astype(int)
+    if folder == "processed/Trace_Anomaly":
+        train = np.load(os.path.join(folder, f"train_x.npy")).astype(np.float32)
+        test = np.load(os.path.join(folder, f"test_x.npy")).astype(np.float32)
+        labels = np.load(os.path.join(folder, f"test_y.npy")).astype(int)
+    else:
+        train = np.load(os.path.join(folder, f"{prefix}train.npy")).astype(np.float32)
+        test = np.load(os.path.join(folder, f"{prefix}test.npy")).astype(np.float32)
+        labels = np.load(os.path.join(folder, f"{prefix}labels.npy")).astype(int)
 
     if less:
         train = train[:int(0.2 * len(train))]
@@ -42,8 +48,8 @@ def positional_encoding(length, depth):
     return tf.concat([sines, cosines], axis=-1)
 
 class TransformerBlock(layers.Layer):
-    def __init__(self, embed_dim, num_heads, ff_dim, rate=0.1):
-        super().__init__()
+    def __init__(self, embed_dim, num_heads, ff_dim, rate=0.1, **kwargs):
+        super().__init__(**kwargs)
         self.att = layers.MultiHeadAttention(num_heads=num_heads, key_dim=embed_dim)
         self.ffn = tf.keras.Sequential([
             layers.Dense(ff_dim, activation='relu'),
@@ -53,12 +59,26 @@ class TransformerBlock(layers.Layer):
         self.layernorm2 = layers.LayerNormalization()
         self.dropout1 = layers.Dropout(rate)
         self.dropout2 = layers.Dropout(rate)
+        self.embed_dim = embed_dim
+        self.num_heads = num_heads
+        self.ff_dim = ff_dim
+        self.rate = rate
 
     def call(self, inputs, training, mask=None):
         attn_output = self.att(inputs, inputs, attention_mask=mask)
         out1 = self.layernorm1(inputs + self.dropout1(attn_output, training=training))
         ffn_output = self.ffn(out1)
         return self.layernorm2(out1 + self.dropout2(ffn_output, training=training))
+
+    def get_config(self):
+        config = super().get_config()
+        config.update({
+            'embed_dim': self.embed_dim,
+            'num_heads': self.num_heads,
+            'ff_dim': self.ff_dim,
+            'rate': self.rate,
+        })
+        return config
 
 def build_tranad_model(window_size, num_features, embed_dim=64, num_heads=4, ff_dim=128):
     # Inputs: window [B, W, F] and focus score [B, W, F]
@@ -153,7 +173,8 @@ def train_tranad(model, X_windows, num_epochs=10, batch_size=64, epsilon=1.01):
 
     for epoch in range(num_epochs):
         total_l1 = total_l2 = count = 0
-        for step, batch in enumerate(dataset):
+        # Use tqdm for progress bar
+        for step, batch in enumerate(tqdm(dataset, desc=f"Epoch {epoch+1}")):
             loss, l1, l2 = train_step(model, optimizer, batch, epsilon, epoch)
             total_l1 += l1.numpy()
             total_l2 += l2.numpy()
@@ -177,25 +198,49 @@ def infer_tranad(model, test_windows):
 
     return anomaly_scores.numpy()
 
-def pot_threshold(scores, q=0.98):
-    """
-    Apply Peak Over Threshold (POT) to get binary anomaly labels.
-    Args:
-        scores: anomaly scores (1D array)
-        q: quantile for thresholding (default: 98th percentile)
-    Returns:
-        binary_labels: 0 or 1 for each score
-        threshold: estimated threshold
-    """
-    threshold = np.quantile(scores, q)
-    excesses = scores[scores > threshold] - threshold
-    if len(excesses) < 5:
-        return np.zeros_like(scores), threshold
+class AdaptivePOT:
+    def __init__(self, q=0.98, level=0.02, min_excess=5):
+        self.q = q
+        self.level = level
+        self.min_excess = min_excess
+        self.initialized = False
+        self.initial_threshold = None
+        self.gpd_params = None
+        self.threshold_history = []  # Track threshold changes
+        self.excess_buffer = []      # Buffer for accumulating excesses
 
-    params = genpareto.fit(excesses)
-    pot_thresh = threshold + genpareto.ppf(0.95, *params)
-    binary_labels = (scores > pot_thresh).astype(int)
-    return binary_labels, pot_thresh
+    def fit(self, init_scores):
+        self.initial_threshold = np.quantile(init_scores, self.q)
+        excesses = init_scores[init_scores > self.initial_threshold] - self.initial_threshold
+        if len(excesses) < self.min_excess:
+            raise ValueError("Not enough excesses to fit GPD.")
+        self.gpd_params = genpareto.fit(excesses)
+        self.initialized = True
+        self.threshold_history.append(self.get_threshold())
+        self.excess_buffer = list(excesses)  # Start buffer with initial excesses
+
+    def get_threshold(self):
+        if not self.initialized:
+            raise RuntimeError("POT not initialized. Call fit() first.")
+        return self.initial_threshold + genpareto.ppf(1 - self.level, *self.gpd_params)
+
+    def predict(self, scores):
+        if not self.initialized:
+            raise RuntimeError("POT not initialized. Call fit() first.")
+        dynamic_threshold = self.get_threshold()
+        self.threshold_history.append(dynamic_threshold)
+        binary_labels = (scores > dynamic_threshold).astype(int)
+        return binary_labels, dynamic_threshold
+
+    def update(self, new_scores):
+        excesses = new_scores[new_scores > self.initial_threshold] - self.initial_threshold
+        if len(excesses) > 0:
+            self.excess_buffer.extend(excesses)
+        if len(self.excess_buffer) >= self.min_excess:
+            self.gpd_params = genpareto.fit(self.excess_buffer)
+            new_threshold = self.get_threshold()
+            self.threshold_history.append(new_threshold)
+            print(f"[POT] Updated threshold: {new_threshold}")
 
 
 if __name__ == "__main__":
@@ -207,30 +252,77 @@ if __name__ == "__main__":
     # Load from .npy files
     train_windows, test_windows, labels = load_npy_dataset(folder, prefix, window_size, less)
 
-    # Build & train model
-    model = build_tranad_model(window_size, num_features=train_windows.shape[2])
-    train_tranad(model, train_windows, num_epochs=10)
+    # Check if model exists
+    model_path = "tranad_model.keras"
+    if os.path.exists(model_path):
+        print("Loading existing model...")
+        model = load_model(model_path, custom_objects={'TransformerBlock': TransformerBlock})
+    else:
+        print("Training new model...")
+        model = build_tranad_model(window_size, num_features=train_windows.shape[2])
+        train_tranad(model, train_windows, num_epochs=3)
+        # Save the trained model
+        model.save(model_path)  # Keras format
 
-    # Inference
+    # Inference for train set (for POT fitting)
+    train_scores = infer_tranad(model, tf.convert_to_tensor(train_windows, dtype=tf.float32))
+
+    # Initialize and fit AdaptivePOT
+    pot = AdaptivePOT(q=0.90, level=0.05, min_excess=5)
+    pot.fit(train_scores)
+
+    # Inference for test set
     scores = infer_tranad(model, tf.convert_to_tensor(test_windows, dtype=tf.float32))
-    pred_labels, threshold = pot_threshold(scores)
+
+    # Streaming thresholding and prediction
+    stream_pred_labels = []
+    stream_thresholds = []
+    for i in range(len(scores)):
+        # Predict using current threshold
+        pred, threshold = pot.predict(np.array([scores[i]]))
+        stream_pred_labels.append(pred[0])
+        stream_thresholds.append(threshold)
+        # Update POT with the new score (simulate online/streaming)
+        pot.update(np.array([scores[i]]))
+        print(f"[Main] Step {i}, Score: {scores[i]}, Threshold: {threshold}")
+
+    # Convert to numpy arrays
+    stream_pred_labels = np.array(stream_pred_labels)
+    stream_thresholds = np.array(stream_thresholds)
 
     # Evaluate if labels exist
-    labels = labels[-len(pred_labels):] if labels.ndim == 1 else np.any(labels, axis=1)[-len(pred_labels):]
-    tp = np.sum((pred_labels == 1) & (labels == 1))
-    precision = tp / max(np.sum(pred_labels), 1)
-    recall = tp / max(np.sum(labels), 1)
+    labels_eval = labels[-len(stream_pred_labels):] if labels.ndim == 1 else np.any(labels, axis=1)[-len(stream_pred_labels):]
+    tp = np.sum((stream_pred_labels == 1) & (labels_eval == 1))
+    precision = tp / max(np.sum(stream_pred_labels), 1)
+    recall = tp / max(np.sum(labels_eval), 1)
     f1 = 2 * precision * recall / max(precision + recall, 1)
-    print(f"Threshold: {threshold:.4f} | Precision: {precision:.3f} | Recall: {recall:.3f} | F1: {f1:.3f}")
+    print(f"Final Threshold: {stream_thresholds[-1]:.4f} | Precision: {precision:.3f} | Recall: {recall:.3f} | F1: {f1:.3f}")
 
     # Plot
-    plt.figure(figsize=(12, 4))
-    plt.plot(scores, label='Anomaly Score')
-    plt.axhline(threshold, color='red', linestyle='--', label='POT Threshold')
-    plt.scatter(np.where(pred_labels)[0], scores[pred_labels == 1], color='red', label='Anomalies')
-    plt.title("TranAD Anomaly Detection")
-    plt.xlabel("Time Window Index")
-    plt.ylabel("Score")
-    plt.legend()
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 8))
+    
+    # Plot 1: Anomaly scores and threshold
+    ax1.plot(scores, label='Anomaly Score', alpha=0.7)
+    ax1.plot(stream_thresholds, color='red', linestyle='--', label='Dynamic POT Threshold')
+    ax1.scatter(np.where(stream_pred_labels)[0], scores[stream_pred_labels == 1], color='red', label='Anomalies', zorder=5)
+    ax1.set_title("TranAD Anomaly Detection")
+    ax1.set_xlabel("Time Window Index")
+    ax1.set_ylabel("Score")
+    ax1.legend()
+    
+    # Add metrics as text on the first plot
+    metrics_text = f"Final Threshold: {stream_thresholds[-1]:.4f}\nPrecision: {precision:.3f}\nRecall: {recall:.3f}\nF1: {f1:.3f}"
+    ax1.text(0.99, 0.95, metrics_text, fontsize=10, color='black',
+             ha='right', va='top', transform=ax1.transAxes,
+             bbox=dict(facecolor='white', alpha=0.7, edgecolor='gray'))
+    
+    # Plot 2: Threshold changes over time
+    ax2.plot(stream_thresholds, label='Dynamic Threshold', color='green', linewidth=2)
+    ax2.set_title("POT Threshold Changes Over Time")
+    ax2.set_xlabel("Update Step")
+    ax2.set_ylabel("Threshold Value")
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+    
     plt.tight_layout()
     plt.show()
